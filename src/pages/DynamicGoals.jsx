@@ -37,6 +37,51 @@ function buildCalendarWeeks(year, month) {
     );
 }
 
+/**
+ * Replica a regra do backend (tools/dynamic_meta.py › distribuir_meta_mensal)
+ * em percentuais da meta mensal, para a prévia antes de salvar:
+ * 1. cada semana recebe exatamente o seu percentual;
+ * 2. a fatia da semana é dividida só entre os dias que ela tem no mês, na
+ *    proporção do percentual de cada dia da semana;
+ * 3. semana sem dia com percentual > 0 repassa a fatia às demais semanas,
+ *    na proporção dos percentuais delas;
+ * 4. sem nenhuma semana elegível, o mês é dividido igualmente entre os dias.
+ * O resultado sempre soma 100%. Os centavos são fechados pelo backend.
+ */
+function distributeMonth(weeks, weeklyPercentages, dailyPercentages) {
+    const dayWeights = weeks.map(days =>
+        days.map((day, dayIndex) => (day == null ? 0 : dailyPercentages?.[dayIndex] || 0))
+    );
+    const weekDayTotals = dayWeights.map(weights => weights.reduce((sum, value) => sum + value, 0));
+    const eligibleWeeklyTotal = weeks.reduce(
+        (sum, _, weekIndex) => sum + (weekDayTotals[weekIndex] > 0 ? weeklyPercentages?.[weekIndex] || 0 : 0),
+        0
+    );
+
+    if (eligibleWeeklyTotal <= 0) {
+        const daysInMonth = weeks.flat().filter(day => day != null).length;
+        const share = daysInMonth ? 100 / daysInMonth : 0;
+        return {
+            weekShares: weeks.map(days => days.filter(day => day != null).length * share),
+            dayShares: weeks.map(days => days.map(day => (day == null ? 0 : share))),
+            evenFallback: true,
+        };
+    }
+
+    const weekShares = weeks.map((_, weekIndex) =>
+        weekDayTotals[weekIndex] > 0
+            ? ((weeklyPercentages?.[weekIndex] || 0) * 100) / eligibleWeeklyTotal
+            : 0
+    );
+    const dayShares = dayWeights.map((weights, weekIndex) =>
+        weights.map(weight =>
+            weekDayTotals[weekIndex] > 0 ? (weekShares[weekIndex] * weight) / weekDayTotals[weekIndex] : 0
+        )
+    );
+
+    return { weekShares, dayShares, evenFallback: false };
+}
+
 function evenDistribution(length) {
     const base = Math.floor((100 / length) * 100) / 100;
     const values = Array(length).fill(base);
@@ -197,13 +242,26 @@ export default function DynamicGoals() {
         && dailyParsed?.length === 7
         && totalsAreValid;
 
-    const calendarCoverage = weeks.reduce((coverage, days, weekIndex) =>
-        coverage + days.reduce((weekCoverage, day, dayIndex) => {
-            if (day == null) return weekCoverage;
-            const weekPercentage = weeklyParsed?.[weekIndex] || 0;
-            const dayPercentage = dailyParsed?.[dayIndex] || 0;
-            return weekCoverage + (weekPercentage * dayPercentage) / 100;
-        }, 0), 0);
+    const distribution = formIsValid ? distributeMonth(weeks, weeklyParsed, dailyParsed) : null;
+    const monthClosing = distribution
+        ? distribution.weekShares.reduce((sum, value) => sum + value, 0)
+        : null;
+    // Semanas configuradas com % > 0 mas sem nenhum dia com % > 0 dentro do mês.
+    const passedOnWeeks = distribution && !distribution.evenFallback
+        ? weeks
+            .map((_, weekIndex) => weekIndex)
+            .filter(weekIndex => (weeklyParsed?.[weekIndex] || 0) > 0 && distribution.weekShares[weekIndex] === 0)
+        : [];
+
+    let closingHint = 'Soma das metas diárias = meta mensal';
+    if (!distribution) {
+        closingHint = 'Ajuste os totais para ver a prévia';
+    } else if (distribution.evenFallback) {
+        closingHint = 'Nenhum dia elegível: meta dividida igualmente entre os dias do mês';
+    } else if (passedOnWeeks.length) {
+        const labels = passedOnWeeks.map(index => index + 1).join(', ');
+        closingHint = `Fatia da semana ${labels} repassada às demais semanas`;
+    }
 
     function updateValue(group, index, value) {
         const current = group === 'weekly' ? weekly : daily;
@@ -293,7 +351,8 @@ export default function DynamicGoals() {
                         <h1 className="text-2xl font-bold text-gray-800">Metas dinâmicas</h1>
                         <p className="text-sm text-gray-500 mt-1 max-w-2xl">
                             Distribua a meta mensal entre as semanas e, dentro de cada semana,
-                            entre os dias. A prévia mostra o percentual mensal de cada data.
+                            entre os dias. A prévia mostra o percentual mensal de cada data, e o
+                            mês sempre fecha em 100% da meta mensal.
                         </p>
                     </div>
 
@@ -326,9 +385,11 @@ export default function DynamicGoals() {
                             <p className="text-xs mt-1 opacity-70">Deve totalizar 100%</p>
                         </div>
                         <div className="rounded-2xl border border-blue-200 bg-gradient-to-br from-blue-50 to-white text-blue-800 p-4 shadow-sm">
-                            <p className="text-xs font-semibold uppercase tracking-wide opacity-70">Cobertura no calendário</p>
-                            <p className="text-2xl font-bold mt-1">{calendarCoverage.toFixed(2)}%</p>
-                            <p className="text-xs mt-1 opacity-70">Soma das datas visíveis no mês</p>
+                            <p className="text-xs font-semibold uppercase tracking-wide opacity-70">Fechamento do mês</p>
+                            <p className="text-2xl font-bold mt-1">
+                                {monthClosing == null ? '—' : `${monthClosing.toFixed(2)}%`}
+                            </p>
+                            <p className="text-xs mt-1 opacity-70">{closingHint}</p>
                         </div>
                     </div>
 
@@ -388,7 +449,8 @@ export default function DynamicGoals() {
                             <div>
                                 <h2 className="font-semibold text-gray-800">Calendário de distribuição</h2>
                                 <p className="text-xs text-gray-400 mt-0.5">
-                                    % da data = percentual da semana × percentual do dia
+                                    % da data = fatia da semana dividida entre os dias que ela tem no mês,
+                                    na proporção do percentual de cada dia
                                 </p>
                             </div>
                             <div className="flex flex-wrap items-center justify-end gap-2">
@@ -470,11 +532,22 @@ export default function DynamicGoals() {
                                                         autoFilled={autoCompleted.group === 'weekly' && autoCompleted.index === weekIndex}
                                                         onChange={event => updateValue('weekly', weekIndex, event.target.value)}
                                                     />
+                                                    {distribution
+                                                        && Math.abs(distribution.weekShares[weekIndex] - (weeklyParsed?.[weekIndex] || 0)) > 0.005 && (
+                                                        <span
+                                                            className="mt-0.5 block text-[10px] font-semibold text-amber-700"
+                                                            title={distribution.weekShares[weekIndex] === 0
+                                                                ? 'Nenhum dia desta semana no mês tem percentual maior que zero; a fatia vai para as outras semanas.'
+                                                                : 'Recebe parte da fatia de uma semana sem dias com percentual maior que zero.'}
+                                                        >
+                                                            Efetivo: {distribution.weekShares[weekIndex].toFixed(2)}%
+                                                        </span>
+                                                    )}
                                                 </th>
                                                 {days.map((day, dayIndex) => {
-                                                    const datePercentage = day == null
-                                                        ? 0
-                                                        : ((weeklyParsed?.[weekIndex] || 0) * (dailyParsed?.[dayIndex] || 0)) / 100;
+                                                    const datePercentage = day == null || !distribution
+                                                        ? null
+                                                        : distribution.dayShares[weekIndex][dayIndex];
 
                                                     return (
                                                         <td
@@ -488,7 +561,7 @@ export default function DynamicGoals() {
                                                                     </span>
                                                                     <div>
                                                                         <p className="inline-flex rounded-md bg-[#E7EFF8] px-1.5 py-0.5 text-sm font-bold text-[#17324f] ring-1 ring-blue-200">
-                                                                            {datePercentage.toFixed(2)}%
+                                                                            {datePercentage == null ? '—' : `${datePercentage.toFixed(2)}%`}
                                                                         </p>
                                                                         <p className="mt-1 text-[10px] font-medium uppercase tracking-wide text-gray-400">meta mensal</p>
                                                                     </div>
@@ -507,8 +580,10 @@ export default function DynamicGoals() {
 
                     <div className="mt-5 flex flex-col-reverse sm:flex-row sm:items-center sm:justify-between gap-3">
                         <p className="text-xs text-gray-400 max-w-2xl">
-                            Dias fora do mês não recebem meta. A cobertura pode ficar abaixo de 100%
-                            quando a primeira ou a última semana é parcial.
+                            Dias fora do mês não recebem meta. Na primeira e na última semana, a fatia
+                            configurada é dividida só entre os dias que caem no mês, então o mês sempre
+                            fecha em 100%. Dia com 0% continua sem meta. A prévia é aproximada; os
+                            valores em reais (com centavos) vêm da API depois de salvar.
                         </p>
                         <div className="flex gap-2">
                             <button
